@@ -1,0 +1,15 @@
+{
+  "name": "Silicon Jesus POS",
+  "short_name": "POS",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#0052FF",
+  "theme_color": "#0052FF",
+  "icons": [
+    {
+      "src": "/siliconjesus_logo.png",
+      "sizes": "512x512",
+      "type": "image/png"
+    }
+  ]
+}
