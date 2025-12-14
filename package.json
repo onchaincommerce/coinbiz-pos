@@ -9,6 +9,8 @@
     "lint": "eslint"
   },
   "dependencies": {
+    "@coinbase/cdp-core": "^0.0.71",
+    "@coinbase/cdp-hooks": "^0.0.71",
     "@coinbase/cdp-sdk": "^1.39.0",
     "@types/canvas-confetti": "^1.9.0",
     "@types/jsonwebtoken": "^9.0.10",

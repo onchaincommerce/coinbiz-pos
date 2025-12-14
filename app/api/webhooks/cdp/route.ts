@@ -1,57 +1,6 @@
-import fs from 'fs';
-import path from 'path';
 import { NextResponse } from 'next/server';
 import crypto from 'crypto';
-import { exec } from 'child_process';
-import { db, OrderStatus } from '@/lib/db';
 import { ENV } from '@/lib/env';
-
-// Helper to append log to file
-function logWebhookEvent(event: any) {
-  const logPath = path.join(process.cwd(), 'data', 'webhooks.log');
-  const logEntry = `[${new Date().toISOString()}] ${JSON.stringify(event)}\n`;
-  try {
-    fs.appendFileSync(logPath, logEntry);
-  } catch (err) {
-    console.error('Failed to log webhook event:', err);
-  }
-}
-
-function runAppleScript(script: string) {
-  return new Promise((resolve, reject) => {
-    exec(`osascript -e '${script}'`, (error, stdout, stderr) => {
-      if (error) {
-        console.error('AppleScript error:', error);
-        reject(error);
-        return;
-      }
-      resolve(stdout);
-    });
-  });
-}
-
-async function sendiMessage(message: string, phoneNumber?: string) {
-  const targetNumber = phoneNumber || ENV.MY_PHONE_NUMBER;
-
-  if (!targetNumber) {
-    console.warn('No phone number set for iMessage notification (targetNumber is undefined).');
-    return;
-  }
-  
-  console.log(`Sending iMessage to ${targetNumber}: ${message}`);
-  // Escape single quotes in message for AppleScript
-  const safeMessage = message.replace(/'/g, "'\\''");
-  const safeNumber = targetNumber.replace(/'/g, "'\\''");
-  
-  const script = `tell application "Messages" to send "${safeMessage}" to buddy "${safeNumber}"`;
-  
-  try {
-    await runAppleScript(script);
-    console.log('iMessage sent successfully.');
-  } catch (err) {
-    console.error('Failed to send iMessage:', err);
-  }
-}
 
 /**
  * Verify webhook signature and timestamp
@@ -77,7 +26,6 @@ function verifyWebhookSignature(
 
         // Build header values string
         const headerNameList = headerNames.split(' ');
-        // Note: Headers in Next.js Request are accessible via headers.get()
         const headerValues = headerNameList.map(name => headers.get(name) || '').join('.');
 
         // Build signed payload
@@ -101,7 +49,7 @@ function verifyWebhookSignature(
         }
 
         // Verify timestamp to prevent replay attacks
-        const webhookTime = parseInt(timestamp) * 1000; // Convert to milliseconds
+        const webhookTime = parseInt(timestamp) * 1000;
         const currentTime = Date.now();
         const ageMinutes = (currentTime - webhookTime) / (1000 * 60);
 
@@ -139,84 +87,70 @@ export async function POST(request: Request) {
     }
 
     const event = JSON.parse(rawBody);
-
-    // Log the valid event to file
-    logWebhookEvent(event);
     
     const type = event.eventType; 
-    const data = event; 
+    const data = event;
 
     console.log('Received Webhook:', type, data?.id);
 
     const metadata = data?.metadata;
     const orderId = metadata?.orderId;
-
-    if (!orderId) {
-      console.log('Webhook missing orderId in metadata, ignoring.');
-      return NextResponse.json({ message: 'Ignored' });
-    }
-
-    let newStatus: OrderStatus | null = null;
-
-    // Fetch the order once to use for all notifications
-    const localOrder = db.getOrder(orderId);
+    const customerPhone = metadata?.customerPhone;
+    const customerEmail = metadata?.customerEmail;
 
     switch (type) {
       case 'payment_link.payment.success':
-        newStatus = 'PAID';
+        console.log(`Payment SUCCESS for Order #${orderId}`);
+        console.log(`Amount: ${data.amount} ${data.currency}`);
         
-        // 1. Notify You (Merchant)
-        await sendiMessage(`💰 Payment Received! ${data.amount} ${data.currency} for Order #${orderId}`);
+        // Pre-generate wallet for customer if contact info available
+        if (customerPhone || customerEmail) {
+          try {
+            const baseUrl = process.env.VERCEL_URL 
+              ? `https://${process.env.VERCEL_URL}` 
+              : (ENV.NGROK_URL || 'http://localhost:3000');
+            
+            console.log(`Attempting wallet pre-gen at ${baseUrl}/api/wallet/create`);
 
-        // 2. Notify Customer (if phone exists)
-        if (localOrder && localOrder.customerPhone) {
-           // Pre-generate wallet for magic link
-           try {
-             const walletRes = await fetch(`${process.env.NEXT_PUBLIC_BASE_URL || 'http://localhost:3000'}/api/wallet/create`, {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ phoneNumber: localOrder.customerPhone })
-             });
-             
-             if (walletRes.ok) {
-                 const walletData = await walletRes.json();
-                 const magicLink = `${process.env.NEXT_PUBLIC_BASE_URL || 'http://localhost:3000'}/claim?phone=${encodeURIComponent(localOrder.customerPhone)}&auto=true`;
-                 
-                 await sendiMessage(`Receipt: Your payment of ${data.amount} USDC to Silicon Jesus was successful. Claim your rewards wallet here: ${magicLink}`, localOrder.customerPhone);
-             } else {
-                 // Fallback to standard receipt if wallet creation fails
-                 await sendiMessage(`Receipt: Your payment of ${data.amount} USDC to Silicon Jesus was successful. Thank you!`, localOrder.customerPhone);
-             }
-           } catch (e) {
-               console.error('Failed to create wallet in webhook:', e);
-               await sendiMessage(`Receipt: Your payment of ${data.amount} USDC to Silicon Jesus was successful. Thank you!`, localOrder.customerPhone);
-           }
+            const walletPayload = customerEmail 
+              ? { email: customerEmail }
+              : { phoneNumber: customerPhone };
+
+            const walletRes = await fetch(`${baseUrl}/api/wallet/create`, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify(walletPayload)
+            });
+            
+            const walletData = await walletRes.json();
+            
+            if (walletRes.ok && walletData.success) {
+              const contactInfo = customerEmail || customerPhone;
+              if (walletData.isNewUser) {
+                console.log(`New wallet created for ${contactInfo}:`, walletData.walletAddress);
+              } else {
+                console.log(`Existing wallet found for ${contactInfo}`);
+              }
+            } else {
+              console.error('Wallet creation failed:', walletData.error);
+            }
+          } catch (walletError) {
+            console.error('Error during wallet pre-generation:', walletError);
+          }
         }
         break;
 
       case 'payment_link.payment.failed':
-        newStatus = 'FAILED';
-        
-        // Notify Merchant of Failure
-        await sendiMessage(`❌ Payment FAILED for Order #${orderId}. Amount: ${data.amount} ${data.currency}. Please ask customer to try again.`);
-        
-        // Optionally notify customer if you want them to know why
-        if (localOrder && localOrder.customerPhone) {
-            await sendiMessage(`Notice: Your payment of ${data.amount} USDC to Silicon Jesus failed. Please try again.`, localOrder.customerPhone);
-        }
+        console.log(`Payment FAILED for Order #${orderId}`);
+        console.log(`Amount: ${data.amount} ${data.currency}`);
         break;
 
       case 'payment_link.payment.expired':
-        newStatus = 'EXPIRED';
+        console.log(`Payment EXPIRED for Order #${orderId}`);
         break;
         
       default:
         console.log('Unhandled event type:', type);
-    }
-
-    if (newStatus) {
-      db.updateOrderStatus(orderId, newStatus);
-      console.log(`Updated order ${orderId} to ${newStatus}`);
     }
 
     return NextResponse.json({ received: true });

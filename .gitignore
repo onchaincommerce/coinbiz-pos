@@ -39,3 +39,8 @@ yarn-error.log*
 # typescript
 *.tsbuildinfo
 next-env.d.ts
+
+# data files (local storage, not for production)
+/data/
+orders.json
+webhooks.log

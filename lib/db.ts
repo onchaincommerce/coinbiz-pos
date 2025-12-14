@@ -13,6 +13,7 @@ export interface Order {
   network: string;
   description?: string;
   customerPhone?: string;
+  customerEmail?: string;
   status: OrderStatus;
   createdAt: string;
   paymentLinkId?: string;
@@ -83,5 +84,19 @@ export const db = {
     return orders
       .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime())
       .slice(0, limit);
+  },
+
+  getOrdersByCustomerPhone: (phoneNumber: string): Order[] => {
+    const orders = readOrders();
+    return orders
+      .filter(order => order.customerPhone === phoneNumber)
+      .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
+  },
+
+  getOrdersByCustomerEmail: (email: string): Order[] => {
+    const orders = readOrders();
+    return orders
+      .filter(order => order.customerEmail === email)
+      .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
   },
 };

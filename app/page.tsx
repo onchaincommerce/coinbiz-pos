@@ -1,17 +1,26 @@
 'use client';
 
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useRef } from 'react';
 import { QRCodeSVG } from 'qrcode.react';
 import { clsx, type ClassValue } from 'clsx';
 import { twMerge } from 'tailwind-merge';
 import Image from 'next/image';
 import confetti from 'canvas-confetti';
+import { 
+  useSignInWithSms, 
+  useVerifySmsOTP, 
+  useSignInWithEmail,
+  useVerifyEmailOTP,
+  useIsInitialized, 
+  useSignOut 
+} from '@coinbase/cdp-hooks';
+import { playClick, playKaching, initAudio } from '@/lib/sounds';
 
 function cn(...inputs: ClassValue[]) {
   return twMerge(clsx(inputs));
 }
 
-type View = 'CHARGE' | 'TIPPING' | 'PHONE' | 'PAYMENT' | 'RESULT' | 'HISTORY';
+type View = 'CHARGE' | 'TIPPING' | 'PHONE' | 'PAYMENT' | 'RESULT' | 'HISTORY' | 'CUSTOMER';
 
 // Tax Rate is configured here (could be moved to env/backend)
 const TAX_RATE = 0.08; // 8%
@@ -22,27 +31,46 @@ interface Order {
   amount: string;
   currency: string;
   network: string;
+  description?: string;
+  customerPhone?: string;
+  customerEmail?: string;
   status: 'CREATED' | 'ACTIVE' | 'PAID' | 'FAILED' | 'EXPIRED';
+  paymentLinkId?: string;
   paymentUrl?: string;
   createdAt: string;
 }
+
+type ContactMethod = 'phone' | 'email';
 
 export default function POS() {
   const [view, setView] = useState<View>('CHARGE');
   const [baseAmount, setBaseAmount] = useState(''); // The amount entered by user
   const [tipAmount, setTipAmount] = useState(0);
+  const [contactMethod, setContactMethod] = useState<ContactMethod>('email');
   const [customerPhone, setCustomerPhone] = useState('');
+  const [customerEmail, setCustomerEmail] = useState('');
   const [activeOrder, setActiveOrder] = useState<Order | null>(null);
   const [loading, setLoading] = useState(false);
+
+  // Initialize audio on first interaction
+  useEffect(() => {
+    const handleFirstInteraction = () => {
+      initAudio();
+      document.removeEventListener('touchstart', handleFirstInteraction);
+      document.removeEventListener('click', handleFirstInteraction);
+    };
+    document.addEventListener('touchstart', handleFirstInteraction);
+    document.addEventListener('click', handleFirstInteraction);
+    return () => {
+      document.removeEventListener('touchstart', handleFirstInteraction);
+      document.removeEventListener('click', handleFirstInteraction);
+    };
+  }, []);
 
   // Calculate totals with precision for crypto (USDC has 6 decimals)
   const subtotal = parseFloat(baseAmount) || 0;
   
   // Round to 2 decimal places for compatibility with Coinbase Commerce (which supports max 2 decimals for payment links)
-  // We use Math.floor to generally round down/truncate to safe values, but toFixed(2) is standard.
-  // User requested "round down if it makes sense", but standard rounding is usually best for currency to avoid accumulating errors.
-  // However, to ensure we never exceed 2 decimals, we will format specifically.
-  
   const tax = parseFloat((subtotal * TAX_RATE).toFixed(2));
   const total = parseFloat((subtotal + tax + tipAmount).toFixed(2));
 
@@ -57,7 +85,8 @@ export default function POS() {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ 
             amount: total.toFixed(2), 
-            customerPhone,
+            customerPhone: contactMethod === 'phone' ? customerPhone : undefined,
+            customerEmail: contactMethod === 'email' ? customerEmail : undefined,
             description: `POS Order (Sub: $${subtotal.toFixed(2)}, Tax: $${tax.toFixed(2)}, Tip: $${tipAmount.toFixed(2)})`
         }),
       });
@@ -83,20 +112,6 @@ export default function POS() {
       {/* Background Effect - subtle adjustment for blue theme */}
       <div className="absolute inset-0 pointer-events-none opacity-20 bg-[radial-gradient(circle_at_center,_var(--tw-gradient-stops))] from-white/20 via-transparent to-transparent" />
 
-      {/* Corner Logos */}
-      <div className="absolute top-2 left-2 w-8 h-8 z-0 pointer-events-none opacity-50">
-        <Image src="/siliconjesus_logo2.png" alt="Logo" fill style={{ objectFit: 'contain' }} />
-      </div>
-      <div className="absolute top-2 right-2 w-8 h-8 z-0 pointer-events-none opacity-50">
-        <Image src="/siliconjesus_logo2.png" alt="Logo" fill style={{ objectFit: 'contain' }} />
-      </div>
-      <div className="absolute bottom-2 left-2 w-8 h-8 z-0 pointer-events-none opacity-50">
-        <Image src="/siliconjesus_logo2.png" alt="Logo" fill style={{ objectFit: 'contain' }} />
-      </div>
-      <div className="absolute bottom-2 right-2 w-8 h-8 z-0 pointer-events-none opacity-50">
-        <Image src="/siliconjesus_logo2.png" alt="Logo" fill style={{ objectFit: 'contain' }} />
-      </div>
-
       <div className="flex-1 relative z-10 flex flex-col">
         {view === 'CHARGE' && (
           <ChargeView 
@@ -119,9 +134,13 @@ export default function POS() {
         )}
 
         {view === 'PHONE' && (
-          <PhoneView 
+          <ContactView 
+            contactMethod={contactMethod}
+            setContactMethod={setContactMethod}
             phone={customerPhone}
             setPhone={setCustomerPhone}
+            email={customerEmail}
+            setEmail={setCustomerEmail}
             subtotal={subtotal}
             tax={tax}
             tip={tipAmount}
@@ -150,6 +169,7 @@ export default function POS() {
               setBaseAmount('');
               setTipAmount(0);
               setCustomerPhone('');
+              setCustomerEmail('');
               setActiveOrder(null);
               setView('CHARGE');
             }} 
@@ -159,6 +179,10 @@ export default function POS() {
         {view === 'HISTORY' && (
           <HistoryView onClose={() => setView('CHARGE')} />
         )}
+
+        {view === 'CUSTOMER' && (
+          <CustomerView onClose={() => setView('CHARGE')} />
+        )}
       </div>
 
       {/* Navigation */}
@@ -166,19 +190,27 @@ export default function POS() {
         <nav className="p-4 border-t border-white/10 flex justify-between items-center bg-[#0052FF] z-20">
           <button 
             onClick={() => {
+                playClick();
                 setView('CHARGE');
                 setCustomerPhone(''); 
+                setCustomerEmail('');
                 setTipAmount(0);
             }}
-            className={cn("px-4 py-2 text-sm uppercase tracking-widest transition-colors", (view === 'CHARGE' || view === 'TIPPING' || view === 'PHONE') ? "text-white font-bold" : "text-white/60")}
+            className={cn("px-3 py-2 text-xs uppercase tracking-widest transition-colors", (view === 'CHARGE' || view === 'TIPPING' || view === 'PHONE') ? "text-white font-bold" : "text-white/60")}
           >
             Charge
           </button>
           <button 
-            onClick={() => setView('HISTORY')}
-            className={cn("px-4 py-2 text-sm uppercase tracking-widest transition-colors", view === 'HISTORY' ? "text-white font-bold" : "text-white/60")}
+            onClick={() => { playClick(); setView('HISTORY'); }}
+            className={cn("px-3 py-2 text-xs uppercase tracking-widest transition-colors", view === 'HISTORY' ? "text-white font-bold" : "text-white/60")}
           >
             History
+          </button>
+          <button 
+            onClick={() => { playClick(); setView('CUSTOMER'); }}
+            className={cn("px-3 py-2 text-xs uppercase tracking-widest transition-colors", view === 'CUSTOMER' ? "text-white font-bold" : "text-white/60")}
+          >
+            Account
           </button>
         </nav>
       )}
@@ -196,6 +228,8 @@ function ChargeView({
   onNext: () => void;
 }) {
   const handlePress = (val: string) => {
+    // Play click sound and haptic
+    playClick();
     if (typeof window !== 'undefined' && window.navigator && window.navigator.vibrate) {
         window.navigator.vibrate(5);
     }
@@ -240,6 +274,7 @@ function ChargeView({
 
       <button
         onClick={() => {
+            playClick();
             if (typeof window !== 'undefined' && window.navigator && window.navigator.vibrate) {
                 window.navigator.vibrate(10); 
             }
@@ -277,6 +312,7 @@ function TippingView({
     };
 
     const handleTipPress = (tipVal: number) => {
+        playClick();
         if (typeof window !== 'undefined' && window.navigator && window.navigator.vibrate) {
             window.navigator.vibrate(5);
         }
@@ -297,13 +333,13 @@ function TippingView({
                         autoFocus
                      />
                      <button 
-                        onClick={handleCustomSubmit}
+                        onClick={() => { playClick(); handleCustomSubmit(); }}
                         className="w-full h-16 bg-white text-[#0052FF] font-bold rounded-full uppercase tracking-widest mb-4 active:scale-95 transition-transform"
                      >
                         Add Tip
                      </button>
                      <button 
-                        onClick={() => setCustomTip(false)}
+                        onClick={() => { playClick(); setCustomTip(false); }}
                         className="text-white/70 uppercase text-sm tracking-widest active:opacity-50"
                      >
                         Cancel
@@ -349,6 +385,7 @@ function TippingView({
                     })}
                     <button
                         onClick={() => {
+                            playClick();
                             if (typeof window !== 'undefined' && window.navigator && window.navigator.vibrate) {
                                 window.navigator.vibrate(5);
                             }
@@ -369,7 +406,7 @@ function TippingView({
             </div>
 
              <button 
-                onClick={onBack}
+                onClick={() => { playClick(); onBack(); }}
                 className="w-full h-12 border border-white/20 text-white rounded-full uppercase tracking-widest mt-4 active:bg-white/10 active:scale-95 transition-all"
             >
                 Back
@@ -379,9 +416,13 @@ function TippingView({
 }
 
 
-function PhoneView({
+function ContactView({
+  contactMethod,
+  setContactMethod,
   phone,
   setPhone,
+  email,
+  setEmail,
   subtotal,
   tax,
   tip,
@@ -390,8 +431,12 @@ function PhoneView({
   onCharge,
   loading
 }: {
+  contactMethod: ContactMethod;
+  setContactMethod: (v: ContactMethod) => void;
   phone: string;
   setPhone: (v: string) => void;
+  email: string;
+  setEmail: (v: string) => void;
   subtotal: number;
   tax: number;
   tip: number;
@@ -400,9 +445,11 @@ function PhoneView({
   onCharge: () => void;
   loading: boolean;
 }) {
+  const hasContact = contactMethod === 'email' ? email.length > 0 : phone.length > 0;
+
   return (
     <div className="flex-1 flex flex-col p-6">
-      <div className="flex-1 flex flex-col justify-center space-y-8">
+      <div className="flex-1 flex flex-col justify-center space-y-6">
         <div className="text-center">
             {/* Breakdown Line Items */}
             <div className="bg-white/5 rounded-lg p-4 mb-6 text-sm space-y-2">
@@ -427,21 +474,59 @@ function PhoneView({
             </div>
 
           <h2 className="text-xl font-bold text-white mb-2">Customer Receipt</h2>
-          <p className="text-blue-200 text-sm">Optional: Enter phone number</p>
+          <p className="text-blue-200 text-sm">Optional: Create wallet for customer</p>
         </div>
 
-        <input
-          type="tel"
-          placeholder="+15550000000"
-          value={phone}
-          onChange={(e) => setPhone(e.target.value)}
-          className="w-full bg-white/10 border border-white/20 rounded-xl p-4 text-white text-center text-2xl placeholder:text-white/30 focus:outline-none focus:border-white/50 transition-colors"
-        />
+        {/* Contact Method Toggle */}
+        <div className="flex bg-white/10 rounded-full p-1">
+          <button
+            onClick={() => { playClick(); setContactMethod('email'); }}
+            className={cn(
+              "flex-1 py-2 rounded-full text-sm font-medium transition-all",
+              contactMethod === 'email' 
+                ? "bg-white text-[#0052FF]" 
+                : "text-white/70 hover:text-white"
+            )}
+          >
+            Email
+          </button>
+          <button
+            onClick={() => { playClick(); setContactMethod('phone'); }}
+            className={cn(
+              "flex-1 py-2 rounded-full text-sm font-medium transition-all",
+              contactMethod === 'phone' 
+                ? "bg-white text-[#0052FF]" 
+                : "text-white/70 hover:text-white"
+            )}
+          >
+            Phone
+          </button>
+        </div>
+
+        {/* Input based on selected method */}
+        {contactMethod === 'email' ? (
+          <input
+            type="email"
+            placeholder="customer@example.com"
+            value={email}
+            onChange={(e) => setEmail(e.target.value)}
+            className="w-full bg-white/10 border border-white/20 rounded-xl p-4 text-white text-center text-xl placeholder:text-white/30 focus:outline-none focus:border-white/50 transition-colors"
+          />
+        ) : (
+          <input
+            type="tel"
+            placeholder="+15550000000"
+            value={phone}
+            onChange={(e) => setPhone(e.target.value)}
+            className="w-full bg-white/10 border border-white/20 rounded-xl p-4 text-white text-center text-xl placeholder:text-white/30 focus:outline-none focus:border-white/50 transition-colors"
+          />
+        )}
       </div>
 
       <div className="space-y-4">
         <button
           onClick={() => {
+            playClick();
             if (typeof window !== 'undefined' && window.navigator && window.navigator.vibrate) {
                 window.navigator.vibrate(10);
             }
@@ -450,11 +535,11 @@ function PhoneView({
           disabled={loading}
           className="w-full h-16 bg-white text-[#0052FF] font-bold rounded-full disabled:opacity-50 uppercase tracking-widest hover:bg-blue-50 active:scale-95 transition-all"
         >
-          {loading ? 'Processing...' : (phone ? 'Send Receipt & Charge' : `Charge $${total.toFixed(2)} (No Receipt)`)}
+          {loading ? 'Processing...' : (hasContact ? 'Create Wallet & Charge' : `Charge $${total.toFixed(2)} (No Wallet)`)}
         </button>
         
         <button
-          onClick={onBack}
+          onClick={() => { playClick(); onBack(); }}
           disabled={loading}
           className="w-full h-16 bg-transparent text-white border border-white/20 font-bold rounded-full uppercase tracking-widest hover:bg-white/10 active:bg-white/20 active:scale-95 transition-all"
         >
@@ -475,13 +560,17 @@ function PaymentView({
   onCancel: () => void;
 }) {
   useEffect(() => {
+    // Use paymentLinkId to poll Coinbase directly for status
+    const paymentLinkId = order.paymentLinkId;
+    if (!paymentLinkId) return;
+
     const interval = setInterval(async () => {
       try {
-        const res = await fetch(`/api/pos/orders/${order.id}`);
+        const res = await fetch(`/api/pos/orders/${paymentLinkId}`);
         if (res.ok) {
           const updated = await res.json();
           if (updated.status === 'PAID' || updated.status === 'FAILED' || updated.status === 'EXPIRED') {
-            onComplete(updated);
+            onComplete({ ...order, status: updated.status });
           }
         }
       } catch (e) {
@@ -490,12 +579,12 @@ function PaymentView({
     }, 2000);
 
     return () => clearInterval(interval);
-  }, [order.id, onComplete]);
+  }, [order, onComplete]);
 
   return (
     <div className="flex-1 flex flex-col items-center justify-center p-8 text-center relative">
       <div className="absolute top-4 left-4 z-20">
-        <button onClick={onCancel} className="text-blue-200 uppercase text-xs tracking-widest hover:text-white active:opacity-50">
+        <button onClick={() => { playClick(); onCancel(); }} className="text-blue-200 uppercase text-xs tracking-widest hover:text-white active:opacity-50">
           Cancel
         </button>
       </div>
@@ -528,6 +617,9 @@ function ResultView({ order, onReset }: { order: Order; onReset: () => void }) {
 
   useEffect(() => {
     if (isSuccess) {
+        // Play ka-ching sound!
+        playKaching();
+        
         // Fire confetti
         const duration = 3 * 1000;
         const animationEnd = Date.now() + duration;
@@ -535,7 +627,7 @@ function ResultView({ order, onReset }: { order: Order; onReset: () => void }) {
 
         const randomInRange = (min: number, max: number) => Math.random() * (max - min) + min;
 
-        const interval: any = setInterval(function() {
+        const interval: ReturnType<typeof setInterval> = setInterval(function() {
             const timeLeft = animationEnd - Date.now();
 
             if (timeLeft <= 0) {
@@ -577,7 +669,7 @@ function ResultView({ order, onReset }: { order: Order; onReset: () => void }) {
       </p>
 
       <button
-        onClick={onReset}
+        onClick={() => { playClick(); onReset(); }}
         className="w-full h-16 bg-white text-[#0052FF] font-bold rounded-full uppercase tracking-widest hover:bg-blue-50 transition-colors active:scale-95"
       >
         New Charge
@@ -596,8 +688,8 @@ function HistoryView({ onClose }: { onClose: () => void }) {
   return (
     <div className="flex-1 flex flex-col bg-[#0052FF] absolute inset-0 z-30 overflow-y-auto">
       <div className="p-4 border-b border-white/10 flex justify-between items-center sticky top-0 bg-[#0052FF]/90 backdrop-blur-md">
-        <h2 className="text-sm uppercase tracking-widest text-white">History</h2>
-        <button onClick={onClose} className="text-blue-200 text-sm uppercase tracking-widest hover:text-white active:opacity-50">Close</button>
+        <h2 className="text-sm uppercase tracking-widest text-white">Merchant History</h2>
+        <button onClick={() => { playClick(); onClose(); }} className="text-blue-200 text-sm uppercase tracking-widest hover:text-white active:opacity-50">Close</button>
       </div>
 
       <div className="divide-y divide-white/10">
@@ -623,6 +715,317 @@ function HistoryView({ onClose }: { onClose: () => void }) {
             <div className="p-8 text-center text-blue-200 text-sm uppercase tracking-widest">No orders yet</div>
         )}
       </div>
+    </div>
+  );
+}
+
+// Customer Login and Purchase History View
+function CustomerView({ onClose }: { onClose: () => void }) {
+  const [step, setStep] = useState<'contact' | 'otp' | 'verifying' | 'history'>('contact');
+  const [authMethod, setAuthMethod] = useState<'email' | 'phone'>('email');
+  const [phoneNumber, setPhoneNumber] = useState('');
+  const [email, setEmail] = useState('');
+  const [otp, setOtp] = useState('');
+  const [flowId, setFlowId] = useState('');
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState('');
+  const [orders, setOrders] = useState<Order[]>([]);
+  const [stats, setStats] = useState<{ totalOrders: number; totalSpent: string; currency: string } | null>(null);
+  const isVerifying = useRef(false);
+
+  // Use CDP hooks
+  const { isInitialized } = useIsInitialized();
+  const { signInWithSms } = useSignInWithSms();
+  const { verifySmsOTP } = useVerifySmsOTP();
+  const { signInWithEmail } = useSignInWithEmail();
+  const { verifyEmailOTP } = useVerifyEmailOTP();
+  const { signOut } = useSignOut();
+
+  const currentContact = authMethod === 'email' ? email : phoneNumber;
+
+  const handleSendOtp = async () => {
+    if (!currentContact || !isInitialized) return;
+    setLoading(true);
+    setError('');
+    
+    try {
+      let result;
+      if (authMethod === 'email') {
+        result = await signInWithEmail({ email });
+      } else {
+        result = await signInWithSms({ phoneNumber });
+      }
+      setFlowId(result.flowId);
+      setStep('otp');
+    } catch (e: any) {
+      console.error('Send OTP Error:', e);
+      if (e.message?.includes('not found') || e.message?.includes('doesn\'t exist')) {
+        setError(`No account found for this ${authMethod}. Make a purchase to create an account.`);
+      } else {
+        setError(`Error: ${e.message}`);
+      }
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const handleVerifyOtp = async (otpCode: string) => {
+    if (!otpCode || otpCode.length !== 6 || !flowId || isVerifying.current) return;
+    isVerifying.current = true;
+    setLoading(true);
+    setError('');
+    setStep('verifying');
+    
+    try {
+      if (authMethod === 'email') {
+        await verifyEmailOTP({ flowId, otp: otpCode });
+      } else {
+        await verifySmsOTP({ flowId, otp: otpCode });
+      }
+      
+      // OTP verified - fetch orders
+      const endpoint = authMethod === 'email'
+        ? `/api/pos/orders/by-email?email=${encodeURIComponent(email)}`
+        : `/api/pos/orders/by-phone?phone=${encodeURIComponent(phoneNumber)}`;
+      
+      const res = await fetch(endpoint);
+      if (res.ok) {
+        const data = await res.json();
+        setOrders(data.orders || []);
+        setStats(data.stats || null);
+      }
+      setStep('history');
+    } catch (e: any) {
+      console.error('Verify OTP Error:', e);
+      setError(`Verification failed: ${e.message}`);
+      setStep('otp');
+      isVerifying.current = false;
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  // Auto-verify when OTP reaches 6 digits
+  useEffect(() => {
+    if (otp.length === 6 && step === 'otp' && flowId && !isVerifying.current) {
+      handleVerifyOtp(otp);
+    }
+  }, [otp, step, flowId]);
+
+  const handleOtpChange = (value: string) => {
+    const cleaned = value.replace(/\D/g, '').slice(0, 6);
+    setOtp(cleaned);
+  };
+
+  const handleResend = async () => {
+    setOtp('');
+    setFlowId('');
+    isVerifying.current = false;
+    await handleSendOtp();
+  };
+
+  const handleLogout = async () => {
+    await signOut();
+    setStep('contact');
+    setPhoneNumber('');
+    setEmail('');
+    setOtp('');
+    setFlowId('');
+    setOrders([]);
+    setStats(null);
+    setError('');
+    isVerifying.current = false;
+  };
+
+  return (
+    <div className="flex-1 flex flex-col bg-[#0052FF] absolute inset-0 z-30 overflow-y-auto">
+      <div className="p-4 border-b border-white/10 flex justify-between items-center sticky top-0 bg-[#0052FF]/90 backdrop-blur-md">
+        <h2 className="text-sm uppercase tracking-widest text-white">
+          {step === 'history' ? 'My Purchases' : 'Customer Login'}
+        </h2>
+        <button onClick={() => { playClick(); onClose(); }} className="text-blue-200 text-sm uppercase tracking-widest hover:text-white active:opacity-50">
+          Close
+        </button>
+      </div>
+
+      {step === 'contact' && (
+        <div className="flex-1 flex flex-col items-center justify-center p-6">
+          <div className="w-16 h-16 mb-6 relative opacity-60">
+            <Image src="/siliconjesus_logo2.png" alt="Logo" fill style={{ objectFit: 'contain' }} />
+          </div>
+          <h3 className="text-xl font-bold text-white mb-2">View Your Purchases</h3>
+          <p className="text-blue-200 text-sm mb-6 text-center">
+            Enter your {authMethod} to see your purchase history
+          </p>
+          
+          {error && (
+            <div className="mb-4 p-3 bg-red-500/20 rounded-lg text-red-200 text-sm text-center max-w-xs">
+              {error}
+            </div>
+          )}
+
+          {/* Auth Method Toggle */}
+          <div className="flex bg-white/10 rounded-full p-1 w-full max-w-xs mb-4">
+            <button
+              onClick={() => { playClick(); setAuthMethod('email'); }}
+              className={cn(
+                "flex-1 py-2 rounded-full text-sm font-medium transition-all",
+                authMethod === 'email' 
+                  ? "bg-white text-[#0052FF]" 
+                  : "text-white/70 hover:text-white"
+              )}
+            >
+              Email
+            </button>
+            <button
+              onClick={() => { playClick(); setAuthMethod('phone'); }}
+              className={cn(
+                "flex-1 py-2 rounded-full text-sm font-medium transition-all",
+                authMethod === 'phone' 
+                  ? "bg-white text-[#0052FF]" 
+                  : "text-white/70 hover:text-white"
+              )}
+            >
+              Phone
+            </button>
+          </div>
+          
+          {authMethod === 'email' ? (
+            <input
+              type="email"
+              placeholder="you@example.com"
+              value={email}
+              onChange={(e) => setEmail(e.target.value)}
+              className="w-full max-w-xs p-4 rounded-xl bg-white/10 border border-white/20 text-white text-center text-lg placeholder-white/40 focus:outline-none focus:border-white/50 mb-4"
+            />
+          ) : (
+            <input
+              type="tel"
+              placeholder="+1 (555) 000-0000"
+              value={phoneNumber}
+              onChange={(e) => setPhoneNumber(e.target.value)}
+              className="w-full max-w-xs p-4 rounded-xl bg-white/10 border border-white/20 text-white text-center text-lg placeholder-white/40 focus:outline-none focus:border-white/50 mb-4"
+            />
+          )}
+          
+          <button
+            onClick={() => { playClick(); handleSendOtp(); }}
+            disabled={loading || !currentContact}
+            className="w-full max-w-xs p-4 rounded-xl bg-white hover:bg-blue-50 text-[#0052FF] font-bold disabled:opacity-50 transition-all active:scale-95"
+          >
+            {loading ? 'Sending...' : 'Send Code'}
+          </button>
+        </div>
+      )}
+
+      {step === 'otp' && (
+        <div className="flex-1 flex flex-col items-center justify-center p-6">
+          <h3 className="text-xl font-bold text-white mb-2">Enter Code</h3>
+          <p className="text-blue-200 text-sm mb-6 text-center">
+            Code sent to {currentContact}
+          </p>
+          
+          {error && (
+            <div className="mb-4 p-3 bg-red-500/20 rounded-lg text-red-200 text-sm text-center max-w-xs">
+              {error}
+            </div>
+          )}
+          
+          <input
+            type="text"
+            inputMode="numeric"
+            maxLength={6}
+            placeholder="000000"
+            value={otp}
+            onChange={(e) => handleOtpChange(e.target.value)}
+            className="w-full max-w-xs p-4 rounded-xl bg-white/10 border border-white/20 text-white text-center text-2xl tracking-[0.4em] placeholder-white/40 focus:outline-none focus:border-white/50 font-mono mb-2"
+            autoFocus
+          />
+          <p className="text-white/50 text-xs mb-4">Paste code to auto-verify</p>
+          <div className="flex gap-2 w-full max-w-xs">
+            <button
+              onClick={() => { playClick(); handleResend(); }}
+              disabled={loading}
+              className="flex-1 p-3 text-white/60 hover:text-white text-sm border border-white/20 rounded-xl disabled:opacity-50"
+            >
+              Resend
+            </button>
+            <button
+              onClick={() => { playClick(); setStep('contact'); setOtp(''); setFlowId(''); setError(''); isVerifying.current = false; }}
+              className="flex-1 p-3 text-white/60 hover:text-white text-sm border border-white/20 rounded-xl"
+            >
+              Change
+            </button>
+          </div>
+        </div>
+      )}
+
+      {step === 'verifying' && (
+        <div className="flex-1 flex flex-col items-center justify-center p-6">
+          <div className="w-10 h-10 border-4 border-white/30 border-t-white rounded-full animate-spin mb-4"></div>
+          <p className="text-blue-200 text-sm">Verifying...</p>
+        </div>
+      )}
+
+      {step === 'history' && (
+        <div className="flex-1 flex flex-col">
+          {/* Stats Card */}
+          {stats && (
+            <div className="p-6 border-b border-white/10">
+              <div className="bg-white/10 rounded-xl p-4">
+                <div className="flex justify-between items-center">
+                  <div>
+                    <div className="text-blue-200 text-xs uppercase tracking-widest mb-1">Total Purchases</div>
+                    <div className="text-2xl font-bold text-white">{stats.totalOrders}</div>
+                  </div>
+                  <div className="text-right">
+                    <div className="text-blue-200 text-xs uppercase tracking-widest mb-1">Total Spent</div>
+                    <div className="text-2xl font-bold text-white">{stats.totalSpent} {stats.currency}</div>
+                  </div>
+                </div>
+              </div>
+            </div>
+          )}
+
+          {/* Order List */}
+          <div className="flex-1 divide-y divide-white/10">
+            {orders.length > 0 ? (
+              orders.map(order => (
+                <div key={order.id} className="p-4 flex justify-between items-center">
+                  <div>
+                    <div className="text-white font-light">{order.amount} USDC</div>
+                    <div className="text-xs text-blue-200 mt-1">
+                      {new Date(order.createdAt).toLocaleDateString()} at {new Date(order.createdAt).toLocaleTimeString()}
+                    </div>
+                    {order.description && (
+                      <div className="text-xs text-white/50 mt-1 truncate max-w-[200px]">
+                        {order.description}
+                      </div>
+                    )}
+                  </div>
+                  <div className="bg-white text-[#0052FF] text-xs px-2 py-1 rounded uppercase tracking-widest font-bold">
+                    Paid
+                  </div>
+                </div>
+              ))
+            ) : (
+              <div className="p-8 text-center text-blue-200 text-sm">
+                No purchases yet. Make your first purchase to see it here.
+              </div>
+            )}
+          </div>
+
+          {/* Logout Button */}
+          <div className="p-4 border-t border-white/10">
+            <button
+              onClick={() => { playClick(); handleLogout(); }}
+              className="w-full p-3 text-white/60 hover:text-white text-sm border border-white/20 rounded-xl uppercase tracking-widest"
+            >
+              Sign Out
+            </button>
+          </div>
+        </div>
+      )}
     </div>
   );
 }
